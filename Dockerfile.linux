@@ -1,0 +1,93 @@
+# Dockerfile.linux
+#
+# Single-container Linux image running the full Meetily backend stack:
+#   - Whisper transcription server (port 8178)
+#   - FastAPI meeting backend (port 5167)
+#
+# Usage:
+#   docker build -f Dockerfile.linux -t meetily backend/
+#   docker run -p 5167:5167 -p 8178:8178 \
+#     -v meetily-models:/app/whisper/models \
+#     -v meetily-data:/app/data \
+#     meetily
+
+# ---------------------------------------------------------------------------
+# Stage 1: Build whisper-server from source (CPU-only)
+# ---------------------------------------------------------------------------
+FROM ubuntu:22.04 AS builder
+
+ARG DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y \
+    build-essential \
+    cmake \
+    git \
+    pkg-config \
+    libsdl2-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY whisper.cpp/ ./whisper.cpp/
+RUN rm -rf ./whisper.cpp/build
+
+WORKDIR /src/whisper.cpp
+RUN cmake -B build \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DWHISPER_BUILD_SERVER=ON \
+    -DWHISPER_BUILD_EXAMPLES=ON \
+    -DWHISPER_BUILD_TESTS=OFF \
+    -DBUILD_SHARED_LIBS=OFF \
+    -DGGML_STATIC=ON \
+    -DGGML_NATIVE=OFF \
+    -DGGML_CUDA=OFF \
+    -DGGML_METAL=OFF \
+    -DGGML_OPENCL=OFF \
+    -DGGML_ACCELERATE=OFF
+
+RUN cmake --build build --config Release --target whisper-server -j$(nproc)
+
+# ---------------------------------------------------------------------------
+# Stage 2: Runtime — Python + whisper-server + supervisord
+# ---------------------------------------------------------------------------
+FROM python:3.11-slim AS runtime
+
+ARG DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y \
+    curl \
+    ffmpeg \
+    supervisor \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN mkdir -p /app/whisper/models /app/whisper/uploads /app/backend /app/data /var/log/supervisor
+
+COPY --from=builder /src/whisper.cpp/build/bin/whisper-server /app/whisper/
+
+COPY docker/entrypoint.sh /app/whisper/entrypoint.sh
+RUN chmod +x /app/whisper/entrypoint.sh \
+    && sed -i 's/\r$//' /app/whisper/entrypoint.sh
+
+COPY requirements.txt /app/backend/
+RUN pip install --no-cache-dir -r /app/backend/requirements.txt
+
+COPY app/ /app/backend/
+
+COPY supervisord.conf /etc/supervisor/conf.d/meetily.conf
+
+ENV PYTHONPATH=/app/backend
+ENV PYTHONUNBUFFERED=1
+ENV DATABASE_PATH=/app/data/meeting_minutes.db
+ENV WHISPER_MODEL=models/ggml-base.en.bin
+ENV WHISPER_HOST=0.0.0.0
+ENV WHISPER_PORT=8178
+ENV WHISPER_THREADS=0
+ENV WHISPER_USE_GPU=false
+ENV WHISPER_LANGUAGE=en
+
+EXPOSE 5167 8178
+
+HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
+    CMD curl -f http://localhost:5167/get-meetings && curl -f http://localhost:8178/ || exit 1
+
+CMD ["supervisord", "-n", "-c", "/etc/supervisor/conf.d/meetily.conf"]
