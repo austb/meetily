@@ -4,18 +4,42 @@
 #   - Whisper transcription server (port 8178)
 #   - FastAPI meeting backend (port 5167)
 #
+# Supports three GPU variants via build arg:
+#   GPU=cpu      (default) Minimal, no acceleration
+#   GPU=openblas           OpenBLAS-optimized CPU inference
+#   GPU=cuda               NVIDIA CUDA GPU acceleration
+#
 # Usage:
-#   docker build -f Dockerfile.linux -t meetily backend/
+#   docker build -f Dockerfile.linux -t meetily:cpu backend/
+#   docker build -f Dockerfile.linux --build-arg GPU=openblas -t meetily:openblas backend/
+#   docker build -f Dockerfile.linux --build-arg GPU=cuda -t meetily:cuda backend/
+#
 #   docker run -p 5167:5167 -p 8178:8178 \
 #     -v meetily-models:/app/whisper/models \
 #     -v meetily-data:/app/data \
-#     meetily
+#     meetily:cpu
+#
+#   # For CUDA, pass --gpus all:
+#   docker run --gpus all -p 5167:5167 -p 8178:8178 \
+#     -v meetily-models:/app/whisper/models \
+#     -v meetily-data:/app/data \
+#     meetily:cuda
+
+ARG GPU=cpu
 
 # ---------------------------------------------------------------------------
-# Stage 1: Build whisper-server from source (CPU-only)
+# Builder base images — Docker selects one based on GPU arg
 # ---------------------------------------------------------------------------
-FROM ubuntu:22.04 AS builder
+FROM ubuntu:22.04 AS base-cpu
+FROM ubuntu:22.04 AS base-openblas
+FROM nvidia/cuda:12.3.1-devel-ubuntu22.04 AS base-cuda
 
+# ---------------------------------------------------------------------------
+# Stage 1: Build whisper-server from source
+# ---------------------------------------------------------------------------
+FROM base-${GPU} AS builder
+
+ARG GPU=cpu
 ARG DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y \
@@ -24,6 +48,7 @@ RUN apt-get update && apt-get install -y \
     git \
     pkg-config \
     libsdl2-dev \
+    $([ "$GPU" = "openblas" ] && echo "libopenblas-dev") \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
@@ -39,7 +64,8 @@ RUN cmake -B build \
     -DBUILD_SHARED_LIBS=OFF \
     -DGGML_STATIC=ON \
     -DGGML_NATIVE=OFF \
-    -DGGML_CUDA=OFF \
+    -DGGML_CUDA=$([ "$GPU" = "cuda" ] && echo "ON" || echo "OFF") \
+    -DGGML_BLAS=$([ "$GPU" = "openblas" ] && echo "ON" || echo "OFF") \
     -DGGML_METAL=OFF \
     -DGGML_OPENCL=OFF \
     -DGGML_ACCELERATE=OFF
@@ -47,10 +73,18 @@ RUN cmake -B build \
 RUN cmake --build build --config Release --target whisper-server -j$(nproc)
 
 # ---------------------------------------------------------------------------
+# Runtime base images — Docker selects one based on GPU arg
+# ---------------------------------------------------------------------------
+FROM python:3.11-slim AS runtime-cpu
+FROM python:3.11-slim AS runtime-openblas
+FROM nvidia/cuda:12.3.1-runtime-ubuntu22.04 AS runtime-cuda
+
+# ---------------------------------------------------------------------------
 # Stage 2: Runtime — Python + whisper-server + supervisord
 # ---------------------------------------------------------------------------
-FROM python:3.11-slim AS runtime
+FROM runtime-${GPU} AS runtime
 
+ARG GPU=cpu
 ARG DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y \
@@ -58,6 +92,8 @@ RUN apt-get update && apt-get install -y \
     ffmpeg \
     supervisor \
     ca-certificates \
+    $([ "$GPU" = "openblas" ] && echo "libopenblas0") \
+    $([ "$GPU" = "cuda" ] && echo "python3 python3-pip") \
     && rm -rf /var/lib/apt/lists/*
 
 RUN mkdir -p /app/whisper/models /app/whisper/uploads /app/backend /app/data /var/log/supervisor
@@ -69,7 +105,8 @@ RUN chmod +x /app/whisper/entrypoint.sh \
     && sed -i 's/\r$//' /app/whisper/entrypoint.sh
 
 COPY requirements.txt /app/backend/
-RUN pip install --no-cache-dir -r /app/backend/requirements.txt
+RUN pip install --no-cache-dir -r /app/backend/requirements.txt \
+    || pip3 install --no-cache-dir -r /app/backend/requirements.txt
 
 COPY app/ /app/backend/
 
@@ -82,7 +119,7 @@ ENV WHISPER_MODEL=models/ggml-base.en.bin
 ENV WHISPER_HOST=0.0.0.0
 ENV WHISPER_PORT=8178
 ENV WHISPER_THREADS=0
-ENV WHISPER_USE_GPU=false
+ENV WHISPER_USE_GPU=true
 ENV WHISPER_LANGUAGE=en
 
 EXPOSE 5167 8178
